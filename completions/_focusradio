@@ -1,0 +1,30 @@
+#compdef focusradio
+#
+# zsh completion for focusradio
+#
+# Install: put this file (named `_focusradio`) in a directory on your
+# $fpath, e.g. ~/.zsh/completions, then in ~/.zshrc:
+#   fpath=(~/.zsh/completions $fpath)
+#   autoload -Uz compinit && compinit
+
+local -a subcommands
+subcommands=(
+    'play:play a station (optionally timed, e.g. 50m)'
+    'stop:stop playback'
+    'now:show what is playing'
+    'list:list available stations'
+    'discover:search Radio Browser and add stations'
+    'fav:save the current track to favorites'
+    'favs:show favorites'
+    'history:last n scrobbled tracks'
+    'help:show usage'
+)
+
+if (( CURRENT == 2 )); then
+    _describe 'command' subcommands
+elif (( CURRENT == 3 )) && [[ ${words[2]} == play ]]; then
+    # station names straight from the script — stays in sync with STATIONS
+    local -a stations
+    stations=(${(f)"$(focusradio _stations 2>/dev/null)"})
+    _describe 'station' stations
+fi

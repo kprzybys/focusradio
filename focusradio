@@ -1,0 +1,607 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Stations: name|URL|description — edit here
+STATIONS='drone|https://somafm.com/dronezone.pls|Drone Zone
+groove|https://somafm.com/groovesalad.pls|Groove Salad
+space|https://somafm.com/deepspaceone.pls|Deep Space One
+mission|https://somafm.com/missioncontrol.pls|Mission Control
+lofi|https://somafm.com/fluid.pls|Fluid
+synphaera|https://somafm.com/synphaera.pls|Synphaera (electronic ambient)
+station|https://somafm.com/spacestation.pls|Space Station Soma
+sf1033|https://somafm.com/sf1033.pls|SF 10-33 (ambient + SF police scanner)
+sleep|http://radio.stereoscenic.com/asp-h|Ambient Sleeping Pill (beat-free)
+ambient|http://radio.stereoscenic.com/ama-h|a.m. Ambient (bright daytime)
+9128|https://streams.radio.co/s0aa1e6f4a/listen|9128.live (ambient/drone)
+cryo|http://streams.echoesofbluemars.org:8000/cryosleep|Cryosleep (beatless drone)
+slowfocus|https://stream-mixtape-geo.ntslive.net/mixtape|NTS Slow Focus (drone/ragas)
+code|https://coderadio-admin-v2.freecodecamp.org/listen/coderadio/radio.mp3|Code Radio (beats to code to)'
+
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    RUN_DIR="$XDG_RUNTIME_DIR/focusradio"
+else
+    RUN_DIR="/tmp/focusradio-$(id -u)"
+fi
+SOCK="$RUN_DIR/mpv.sock"
+PIDFILE="$RUN_DIR/mpv.pid"
+STATIONFILE="$RUN_DIR/station"
+WATCHPID="$RUN_DIR/watch.pid"
+FALLBACKFLAG="$RUN_DIR/fallback"
+
+if [[ -n "${XDG_DATA_HOME:-}" ]]; then
+    DATA_DIR="$XDG_DATA_HOME/focusradio"
+else
+    DATA_DIR="$HOME/.local/share/focusradio"
+fi
+PLAYEDLOG="$DATA_DIR/played.log"
+FAVSFILE="$DATA_DIR/favs.log"
+# Stations added by `discover`, same name|url|desc format as STATIONS above.
+STATIONSFILE="$DATA_DIR/stations.local"
+
+# Seconds for the gentle fade on start/stop/switch; FOCUSRADIO_FADE=0 disables it.
+FADE="${FOCUSRADIO_FADE:-3}"
+
+usage() {
+    cat <<'EOF'
+usage: focusradio <command>
+
+  play <station> [time]   play (running play again switches station);
+                          with time (50m/1h) fades out and stops itself
+  stop            stop playback
+  now             show what is playing
+  list            list available stations
+  discover <q>    search Radio Browser for <q> (tag/keyword) and add stations
+  fav             save the current track to favorites
+  favs            show favorites
+  history [n]     last n tracks from the play log (default 20)
+EOF
+}
+
+# Built-in stations plus the user's discovered ones, blank lines dropped.
+all_stations() {
+    {
+        printf '%s\n' "$STATIONS"
+        if [[ -f "$STATIONSFILE" ]]; then
+            cat "$STATIONSFILE"
+        fi
+    } | awk 'NF'
+}
+
+station_url() {
+    # first match wins, so a built-in name can't be shadowed by the user file
+    awk -F'|' -v n="$1" '$1 == n { print $2; exit }' <<<"$(all_stations)"
+}
+
+# Accept only http(s) URLs with no pipe/space chars — station URLs are
+# attacker-supplied (Radio Browser), so anything else is refused.
+valid_stream_url() {
+    [[ "$1" =~ ^https?://[^[:space:]|]+$ ]]
+}
+
+is_playing() {
+    [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+}
+
+clear_state() {
+    rm -f "$SOCK" "$PIDFILE" "$STATIONFILE" "$WATCHPID" "$FALLBACKFLAG"
+}
+
+# Make sure RUN_DIR exists and is private. XDG_RUNTIME_DIR is already a
+# 0700 per-user dir, but the /tmp fallback lives in a world-writable place:
+# create it as 0700 and refuse a pre-existing one that is a symlink or that
+# we don't own, so a local attacker can't pre-plant it to hijack our sockets.
+ensure_run_dir() {
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        mkdir -p "$RUN_DIR"
+        return
+    fi
+    if ! mkdir -m 700 "$RUN_DIR" 2>/dev/null; then
+        if [[ -L "$RUN_DIR" || ! -d "$RUN_DIR" || ! -O "$RUN_DIR" ]]; then
+            echo "refusing to use $RUN_DIR — not a private directory you own" >&2
+            exit 1
+        fi
+        chmod 700 "$RUN_DIR"
+    fi
+}
+
+mpv_get() {
+    if [[ ! -S "$SOCK" ]]; then
+        return 0
+    fi
+    echo "{ \"command\": [\"get_property\", \"$1\"] }" \
+        | socat -t 2 - "$SOCK" 2>/dev/null | jq -r '.data // empty' 2>/dev/null || true
+}
+
+mpv_set() {
+    if [[ ! -S "$SOCK" ]]; then
+        return 0
+    fi
+    echo "{ \"command\": [\"set_property\", \"$1\", $2] }" \
+        | socat -t 2 - "$SOCK" >/dev/null 2>&1 || true
+}
+
+start_mpv() {
+    local url="$1" volume="$2"
+    # `--` stops a station URL that starts with "-" being read as an mpv option
+    nohup mpv --no-video --really-quiet --volume="$volume" \
+        --input-ipc-server="$SOCK" -- "$url" </dev/null >/dev/null 2>&1 &
+    echo $! >"$PIDFILE"
+    disown
+}
+
+# Shut down mpv (quit over the socket, kill as fallback) and wait for it
+# to exit. Does not touch state files — that's clear_state / stop_player.
+quit_mpv() {
+    local pid
+    pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+    if [[ -z "$pid" ]]; then
+        return 0
+    fi
+    if ! echo '{ "command": ["quit"] }' | socat -t 2 - "$SOCK" >/dev/null 2>&1; then
+        kill "$pid" 2>/dev/null || true
+    fi
+    local i
+    for i in $(seq 1 20); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
+}
+
+# Step mpv's volume from $1 to $2 over $3 seconds, in 20 steps.
+ramp_volume() {
+    local from="$1" to="$2" dur="$3"
+    local i v step_sleep
+    step_sleep="$(awk -v d="$dur" 'BEGIN { printf "%.3f", d / 20 }')"
+    for i in $(seq 0 20); do
+        v="$(awk -v a="$from" -v b="$to" -v i="$i" \
+            'BEGIN { printf "%d", a + (b - a) * i / 20 }')"
+        mpv_set volume "$v"
+        if (( i < 20 )); then
+            sleep "$step_sleep"
+        fi
+    done
+}
+
+# Wait until playback has actually started (time-pos advancing) so a fade-in
+# overlaps real audio instead of the buffering silence. Bails if mpv dies or
+# after ~10s so a stuck stream can't hang the caller.
+wait_for_playback() {
+    local i tp
+    for i in $(seq 1 100); do
+        is_playing || return 0
+        tp="$(mpv_get time-pos)"
+        if [[ -n "$tp" ]] && awk -v t="$tp" 'BEGIN { exit !(t > 0) }'; then
+            return 0
+        fi
+        sleep 0.1
+    done
+}
+
+# Ramp the current volume down to 0. No-op when fading is disabled.
+fade_out() {
+    (( FADE > 0 )) || return 0
+    local cur
+    cur="$(mpv_get volume)"
+    ramp_volume "${cur:-100}" 0 "$FADE"
+}
+
+# Ramp volume from 0 up to $1 once playback has begun (instant if disabled).
+fade_in() {
+    local target="$1"
+    if (( FADE <= 0 )); then
+        mpv_set volume "$target"
+        return 0
+    fi
+    wait_for_playback
+    ramp_volume 0 "$target" "$FADE"
+}
+
+# Start mpv with a gentle fade-in to volume $2 (instant when fading is off).
+play_faded() {
+    local url="$1" target="$2"
+    if (( FADE > 0 )); then
+        start_mpv "$url" 0
+        fade_in "$target"
+    else
+        start_mpv "$url" "$target"
+    fi
+}
+
+# "50m" / "1h" / "90s" / "50" (minutes) → seconds; bad format → nothing
+parse_duration() {
+    local n unit
+    if [[ "$1" =~ ^([0-9]+)([smh]?)$ ]]; then
+        n="${BASH_REMATCH[1]}"; unit="${BASH_REMATCH[2]}"
+        case "$unit" in
+            s) echo "$n" ;;
+            h) echo $((n * 3600)) ;;
+            *) echo $((n * 60)) ;;
+        esac
+    fi
+}
+
+cmd_list() {
+    local current=""
+    if is_playing; then
+        current="$(cat "$STATIONFILE")"
+    fi
+    local name url desc mark
+    while IFS='|' read -r name url desc; do
+        [[ -z "$name" ]] && continue
+        mark=" "
+        if [[ "$name" == "$current" ]]; then
+            mark="▶"
+        fi
+        printf '%s %-10s %s\n' "$mark" "$name" "$desc"
+    done <<<"$(all_stations)"
+}
+
+# Bare station names, one per line — used by shell completion (_stations).
+cmd_stations() {
+    awk -F'|' 'NF { print $1 }' <<<"$(all_stations)"
+}
+
+# Stop the watcher + mpv and clear state.
+stop_player() {
+    if [[ -f "$WATCHPID" ]]; then
+        kill "$(cat "$WATCHPID")" 2>/dev/null || true
+    fi
+    # watcher is dead now, so nothing else touches the volume while we fade
+    if is_playing; then
+        fade_out
+    fi
+    quit_mpv
+    # close a rare race: the watcher may have started noise between the kill
+    # and the quit
+    pkill -f -- "--input-ipc-server=$SOCK" 2>/dev/null || true
+    clear_state
+}
+
+cmd_play() {
+    local station="${1:-}" dur="${2:-}"
+    local url secs=0
+    url="$(station_url "$station")"
+    if [[ -z "$url" ]]; then
+        echo "unknown station: '$station' — available:" >&2
+        cmd_list >&2
+        exit 1
+    fi
+    if [[ -n "$dur" ]]; then
+        secs="$(parse_duration "$dur")"
+        if [[ -z "$secs" ]]; then
+            echo "bad time: '$dur' (examples: 50m, 1h, 90s)" >&2
+            exit 1
+        fi
+    fi
+    if ! command -v mpv >/dev/null 2>&1; then
+        echo "mpv not found in PATH — install mpv" >&2
+        exit 1
+    fi
+    if is_playing; then
+        stop_player
+    fi
+    clear_state
+    ensure_run_dir
+    mkdir -p "$DATA_DIR"
+    local start_vol=100
+    if (( FADE > 0 )); then
+        start_vol=0
+    fi
+    start_mpv "$url" "$start_vol"
+    echo "$station" >"$STATIONFILE"
+    nohup "$0" _watch "$station" "$url" "$secs" </dev/null >/dev/null 2>&1 &
+    echo $! >"$WATCHPID"
+    disown
+    if (( secs > 0 )); then
+        echo "▶ $station (for $dur, fading out at the end)"
+    else
+        echo "▶ $station"
+    fi
+}
+
+cmd_stop() {
+    if ! is_playing; then
+        clear_state
+        echo "nothing is playing" >&2
+        exit 1
+    fi
+    stop_player
+    echo "⏹ stopped"
+}
+
+cmd_now() {
+    if ! is_playing; then
+        clear_state
+        echo "nothing is playing" >&2
+        exit 1
+    fi
+    local station title
+    station="$(cat "$STATIONFILE")"
+    if [[ -f "$FALLBACKFLAG" ]]; then
+        echo "▶ $station — offline, playing brown noise (will return once the stream is back)"
+        return 0
+    fi
+    title="$(mpv_get media-title)"
+    if [[ -n "$title" ]]; then
+        echo "▶ $station — $title"
+    else
+        echo "▶ $station — (no metadata, the stream may still be connecting)"
+    fi
+}
+
+cmd_fav() {
+    if ! is_playing; then
+        echo "nothing is playing" >&2
+        exit 1
+    fi
+    local station title base
+    station="$(cat "$STATIONFILE")"
+    title="$(mpv_get media-title)"
+    base="$(basename "$(mpv_get path)" 2>/dev/null || true)"
+    if [[ -z "$title" || "$title" == "$base" ]]; then
+        echo "no track metadata — nothing to save" >&2
+        exit 1
+    fi
+    mkdir -p "$DATA_DIR"
+    printf '%s\t%s\t%s\n' "$(date '+%F %T')" "$station" "$title" >>"$FAVSFILE"
+    echo "★ saved: $title"
+}
+
+cmd_favs() {
+    if [[ ! -s "$FAVSFILE" ]]; then
+        echo "no favorites yet — save one with 'focusradio fav'"
+        return 0
+    fi
+    column -t -s $'\t' <"$FAVSFILE"
+}
+
+cmd_history() {
+    local n="${1:-20}"
+    if [[ ! -s "$PLAYEDLOG" ]]; then
+        echo "play log is empty — it fills up as you listen"
+        return 0
+    fi
+    tail -n "$n" "$PLAYEDLOG" | column -t -s $'\t'
+}
+
+NOISE_URL="av://lavfi:anoisesrc=colour=brown:sample_rate=44100"
+
+# Stream died: play noise, probe the station URL, switch back once it's up.
+enter_fallback() {
+    local url="$1" code
+    touch "$FALLBACKFLAG"
+    play_faded "$NOISE_URL" 50
+    while true; do
+        sleep 30
+        if [[ "$(cat "$WATCHPID" 2>/dev/null || true)" != "$$" ]]; then
+            exit 0
+        fi
+        # curl's exit code is useless here: stream servers ignore Range and
+        # curl times out even when the server is fine — trust http_code only
+        code="$(curl -s --max-time 5 --range 0-500 -o /dev/null \
+            -w '%{http_code}' "$url" 2>/dev/null || true)"
+        if [[ "$code" == "200" || "$code" == "206" ]]; then
+            break
+        fi
+        if ! is_playing; then
+            start_mpv "$NOISE_URL" 50
+        fi
+    done
+    fade_out
+    quit_mpv
+    play_faded "$url" 100
+    rm -f "$FALLBACKFLAG"
+}
+
+# Session watcher: scrobbling, offline fallback, timed fade + auto-stop.
+# Spawned as 'focusradio _watch'.
+cmd_watch() {
+    local station="$1" url="$2" secs="$3"
+    local fade=0 fade_start=0
+    if (( secs > 0 )); then
+        fade=$(( secs / 3 ))
+        if (( fade > 120 )); then
+            fade=120
+        fi
+        fade_start=$(( $(date +%s) + secs - fade ))
+    fi
+    if (( FADE > 0 )); then
+        fade_in 100
+    fi
+    local title base last_title=""
+    while true; do
+        sleep 5
+        # we are no longer the current watcher (stop / new session) → exit
+        # before touching someone else's mpv on the shared socket
+        if [[ "$(cat "$WATCHPID" 2>/dev/null || true)" != "$$" ]]; then
+            exit 0
+        fi
+        if ! is_playing; then
+            enter_fallback "$url"
+        fi
+        if [[ ! -f "$FALLBACKFLAG" ]]; then
+            title="$(mpv_get media-title)"
+            base="$(basename "$(mpv_get path)" 2>/dev/null || true)"
+            if [[ -n "$title" && "$title" != "$base" && "$title" != "$last_title" ]]; then
+                printf '%s\t%s\t%s\n' "$(date '+%F %T')" "$station" "$title" >>"$PLAYEDLOG"
+                last_title="$title"
+            fi
+        fi
+        if (( fade_start > 0 )) && (( $(date +%s) >= fade_start )); then
+            ramp_volume 95 0 "$fade"
+            quit_mpv
+            clear_state
+            exit 0
+        fi
+    done
+}
+
+# Overridable so the test suite can point discover at a local fixture server.
+RB_API="${FOCUSRADIO_RB_API:-https://all.api.radio-browser.info}"
+
+# True if mpv can actually decode/play $1 within ~15s. Uses its own socket and
+# a null audio output so it never disturbs a running session or makes a sound.
+verify_stream() {
+    local url="$1"
+    local vsock="$RUN_DIR/verify.sock" vpid i tp ok=1
+    ensure_run_dir
+    rm -f "$vsock"
+    mpv --no-config --no-video --really-quiet --volume=0 --ao=null \
+        --input-ipc-server="$vsock" -- "$url" </dev/null >/dev/null 2>&1 &
+    vpid=$!
+    for i in $(seq 1 30); do
+        if ! kill -0 "$vpid" 2>/dev/null; then
+            break                       # mpv gave up → could not play it
+        fi
+        tp="$(echo '{ "command": ["get_property", "time-pos"] }' \
+            | socat -t 1 - "$vsock" 2>/dev/null | jq -r '.data // empty' 2>/dev/null)"
+        if [[ -n "$tp" ]] && awk -v t="$tp" 'BEGIN { exit !(t > 0) }'; then
+            ok=0                        # playback position advanced → it plays
+            break
+        fi
+        sleep 0.5
+    done
+    kill "$vpid" 2>/dev/null || true
+    wait "$vpid" 2>/dev/null || true
+    rm -f "$vsock"
+    return $ok
+}
+
+# A station name → a short, unique key (lowercase alnum, ≤12 chars).
+station_slug() {
+    local base slug taken n=2
+    base="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-12)"
+    [[ -z "$base" ]] && base="station"
+    slug="$base"
+    taken="$(cmd_stations)"
+    while grep -qxF "$slug" <<<"$taken"; do
+        slug="$base$n"
+        n=$((n + 1))
+    done
+    printf '%s' "$slug"
+}
+
+# Search Radio Browser for a tag/keyword and interactively add stations.
+cmd_discover() {
+    local query="$*"
+    if [[ -z "$query" ]]; then
+        echo "usage: focusradio discover <tag or keyword>   (e.g. ambient, drone, lofi)" >&2
+        exit 1
+    fi
+    local c
+    for c in curl jq mpv socat; do
+        if ! command -v "$c" >/dev/null 2>&1; then
+            echo "$c not found in PATH — install it" >&2
+            exit 1
+        fi
+    done
+
+    echo "searching Radio Browser for '$query'…"
+    local json
+    json="$(curl -s --max-time 20 -H 'User-Agent: focusradio/1.0' \
+        -G "$RB_API/json/stations/search" \
+        --data-urlencode "tag=$query" \
+        --data-urlencode "order=clickcount" \
+        --data-urlencode "reverse=true" \
+        --data-urlencode "hidebroken=true" \
+        --data-urlencode "limit=40" 2>/dev/null || true)"
+    if [[ -z "$json" || "$json" == "[]" ]]; then
+        echo "no results (or Radio Browser unreachable) for '$query'" >&2
+        exit 1
+    fi
+
+    # URLs we already have, so we don't offer duplicates
+    local existing
+    existing="$(all_stations | awk -F'|' '{ print $2 }')"
+
+    # name<TAB>url<TAB>codec<TAB>bitrate; drop empties, dedup by url, skip known.
+    # Only accept http(s) URLs with no pipe/space/control chars (these are
+    # attacker-supplied), and strip control chars from names so a crafted name
+    # can't inject terminal escape sequences or corrupt the stations file.
+    local candidates
+    candidates="$(jq -r '.[]
+        | select(.url_resolved | test("^https?://[^[:space:][:cntrl:]|]+$"))
+        | [ (.name | gsub("[[:cntrl:]|]"; " ") | gsub("^ +| +$"; "")),
+            .url_resolved, .codec, (.bitrate | tostring) ] | @tsv' <<<"$json" \
+        | awk -F'\t' -v ex="$existing" '
+            BEGIN { split(ex, a, "\n"); for (k in a) have[a[k]] = 1 }
+            $2 != "" && !seen[$2]++ && !have[$2] { print }' \
+        | head -12 || true)"
+
+    if [[ -z "$candidates" ]]; then
+        echo "only stations you already have matched '$query' — nothing new"
+        exit 0
+    fi
+
+    echo "found for '$query' (stations you already have are skipped):"
+    local -a urls names
+    local i=0 name url codec bitrate
+    while IFS=$'\t' read -r name url codec bitrate; do
+        i=$((i + 1))
+        urls[i]="$url"
+        names[i]="$name"
+        printf '%3d  %-40.40s  %s %sk\n' "$i" "$name" "$codec" "$bitrate"
+    done <<<"$candidates"
+
+    printf 'add which? (numbers space-separated, empty to cancel): '
+    local reply
+    read -r reply || true
+    if [[ -z "${reply// /}" ]]; then
+        echo "cancelled — nothing added"
+        exit 0
+    fi
+
+    mkdir -p "$DATA_DIR"
+    local added=0 sel slug
+    for sel in $reply; do
+        if ! [[ "$sel" =~ ^[0-9]+$ ]] || (( sel < 1 || sel > i )); then
+            echo "  skip '$sel' — not in the list"
+            continue
+        fi
+        name="${names[sel]}"
+        url="${urls[sel]}"
+        if ! valid_stream_url "$url"; then
+            echo "  skip '$name' — unsafe URL" >&2
+            continue
+        fi
+        printf '  verifying %-40.40s … ' "$name"
+        if verify_stream "$url"; then
+            slug="$(station_slug "$name")"
+            printf '%s|%s|%s\n' "$slug" "$url" "$name" >>"$STATIONSFILE"
+            echo "ok — added as '$slug'"
+            added=$((added + 1))
+        else
+            echo "no audio in 15s — skipped"
+        fi
+    done
+    echo "$added station(s) added → $STATIONSFILE"
+    if (( added > 0 )); then
+        echo "play one with 'focusradio play <name>' (see 'focusradio list')"
+    fi
+}
+
+main() {
+    local cmd="${1:-}"
+    case "$cmd" in
+        play) shift; cmd_play "${1:-}" "${2:-}" ;;
+        _watch) shift; cmd_watch "$@" ;;
+        stop) cmd_stop ;;
+        now)  cmd_now ;;
+        list) cmd_list ;;
+        discover) shift; cmd_discover "$@" ;;
+        _stations) cmd_stations ;;
+        fav)  cmd_fav ;;
+        favs) cmd_favs ;;
+        history) shift; cmd_history "${1:-20}" ;;
+        -h|--help|help) usage ;;
+        "") usage >&2; exit 1 ;;
+        *)  echo "unknown command: $cmd" >&2; usage >&2; exit 1 ;;
+    esac
+}
+
+# Run main only when executed, not when sourced (e.g. by the test suite).
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
